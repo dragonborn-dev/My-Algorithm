@@ -3,6 +3,7 @@
 import os
 import re
 import sqlite3
+import sys
 import time
 import tkinter as tk
 from datetime import datetime
@@ -11,7 +12,13 @@ from tkinter import messagebox
 APP_TITLE = "算法记录"
 
 # 数据文件与主程序同目录；旧版本放在 %APPDATA% 下
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "algorithms.db")
+# 打包成 exe（PyInstaller --onefile）时 __file__ 指向临时解压目录，
+# 数据库必须放在 exe 所在目录才能随程序一起保存
+if getattr(sys, "frozen", False):
+    _APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(_APP_DIR, "algorithms.db")
 LEGACY_DB_PATH = os.path.join(
     os.environ.get("APPDATA") or os.path.expanduser("~"),
     "AlgoNotebook",
