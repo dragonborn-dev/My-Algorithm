@@ -2,12 +2,20 @@
 
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
+
+try:  # Pillow 负责图片解码与缩略图；缺失时题目栏降级为提示
+    from PIL import Image, ImageGrab, ImageTk
+
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 APP_TITLE = "算法记录"
 
@@ -19,6 +27,8 @@ if getattr(sys, "frozen", False):
 else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(_APP_DIR, "algorithms.db")
+# 题目图片：文件存目录、路径存库，避免 BLOB 撑大数据库
+ATTACH_DIR = os.path.join(_APP_DIR, "attachments")
 LEGACY_DB_PATH = os.path.join(
     os.environ.get("APPDATA") or os.path.expanduser("~"),
     "AlgoNotebook",
@@ -67,10 +77,15 @@ SIDEBAR_SELECT_FG = "#111111"
 # 左右侧栏：展开宽度与收起后的窄条宽度
 LEFT_WIDTH = 280
 IDEA_WIDTH = 300
+IMG_WIDTH = 300
 COLLAPSED_WIDTH = 44
 SIDEBAR_ANIM_MS = 220
 
 IDEA_EMPTY_HINT = "（还没有思路，点「编辑」补充）"
+IMG_EMPTY_HINT = "（还没有题目图片，点下方「＋ 添加图片」或直接 Ctrl+V 粘贴截图）"
+IMG_PANEL_KEY = "img_panel_collapsed"
+IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+THUMB_WIDTH = 252  # 题目栏内边距扣掉后的缩略图宽度
 
 # 代码区配色：Visual Studio 默认深色主题
 CODE_BG = "#1E1E1E"
@@ -782,6 +797,18 @@ class Store:
             )
             """
         )
+        # 题目图片：与 algorithms 一对多；文件名指向 attachments/<算法id>/ 下的文件
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS images (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                algorithm_id INTEGER NOT NULL,
+                filename     TEXT NOT NULL,
+                sort_order   INTEGER NOT NULL DEFAULT 0,
+                created_at   TEXT NOT NULL
+            )
+            """
+        )
         self.conn.commit()
 
     def all_records(self):
@@ -810,8 +837,40 @@ class Store:
         self.conn.commit()
 
     def delete(self, record_id):
+        self.conn.execute("DELETE FROM images WHERE algorithm_id = ?", (record_id,))
         self.conn.execute("DELETE FROM algorithms WHERE id = ?", (record_id,))
         self.conn.commit()
+
+    # ---------- 题目图片 ----------
+
+    def list_images(self, record_id):
+        """按添加顺序返回 (id, filename)。"""
+        return self.conn.execute(
+            "SELECT id, filename FROM images WHERE algorithm_id = ? "
+            "ORDER BY sort_order ASC, id ASC",
+            (record_id,),
+        ).fetchall()
+
+    def add_image(self, record_id, filename):
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM images WHERE algorithm_id = ?",
+            (record_id,),
+        ).fetchone()
+        self.conn.execute(
+            "INSERT INTO images (algorithm_id, filename, sort_order, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (record_id, filename, row[0], datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        self.conn.commit()
+
+    def delete_image(self, image_id):
+        """删库记录并返回文件名，文件本身由调用方删除。"""
+        row = self.conn.execute(
+            "SELECT filename FROM images WHERE id = ?", (image_id,)
+        ).fetchone()
+        self.conn.execute("DELETE FROM images WHERE id = ?", (image_id,))
+        self.conn.commit()
+        return row[0] if row else None
 
     def get_setting(self, key, default=None):
         row = self.conn.execute(
@@ -998,6 +1057,109 @@ class AddDialog(tk.Toplevel):
         motion.fade_window(self, 1.0, 0.0, 150, on_done=self.destroy)
 
 
+class ImageViewer(tk.Toplevel):
+    """题目图片查看器：滚轮缩放、拖拽平移、左右键在多图间切换。"""
+
+    MIN_SCALE = 0.05
+    MAX_SCALE = 10.0
+    VIEWER_BG = "#202124"
+    VIEWER_SUB = "#9aa0a6"
+
+    def __init__(self, master, paths, index=0):
+        super().__init__(master)
+        self.paths = paths
+        self.index = index
+        self.scale = 1.0
+        self._image = None
+        self._photo = None
+
+        self.title("题目图片")
+        self.configure(bg=self.VIEWER_BG)
+        width = min(960, self.winfo_screenwidth() - 80)
+        height = min(720, self.winfo_screenheight() - 100)
+        self.geometry(f"{width}x{height}")
+        self.transient(master)
+
+        head = tk.Frame(self, bg=self.VIEWER_BG, padx=12, pady=8)
+        head.pack(fill="x")
+        self.counter = tk.Label(
+            head, text="", bg=self.VIEWER_BG, fg=self.VIEWER_SUB, font=UI_FONT,
+        )
+        self.counter.pack(side="left")
+        tk.Label(
+            head, text="滚轮缩放 · 拖动平移 · ← → 切换 · Esc 关闭",
+            bg=self.VIEWER_BG, fg=self.VIEWER_SUB, font=("Microsoft YaHei UI", 9),
+        ).pack(side="left", padx=16)
+        close_button = tk.Button(
+            head, text="✕ 关闭", font=UI_FONT, relief="flat",
+            bg="#3c4043", fg="#e8eaed", activebackground="#4a4e52",
+            activeforeground="#ffffff", cursor="hand2", padx=10, pady=2,
+            command=self.destroy,
+        )
+        close_button.pack(side="right")
+        strip_border(close_button)
+
+        self.canvas = tk.Canvas(
+            self, bg=self.VIEWER_BG, highlightthickness=0, borderwidth=0,
+            cursor="fleur",
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<ButtonPress-1>", lambda e: self.canvas.scan_mark(e.x, e.y))
+        self.canvas.bind("<B1-Motion>", lambda e: self.canvas.scan_dragto(e.x, e.y, gain=1))
+        self.bind("<Left>", lambda _e: self._step(-1))
+        self.bind("<Right>", lambda _e: self._step(1))
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+        self._show()
+        # 首帧画布尚无真实尺寸，布局完成后再按窗口大小重新适配
+        self.after(50, self._fit)
+
+    def _show(self):
+        self._image = Image.open(self.paths[self.index])
+        self._fit()
+        self.counter.configure(
+            text=f"{self.index + 1} / {len(self.paths)}　"
+            f"{os.path.basename(self.paths[self.index])}"
+        )
+
+    def _fit(self):
+        """缩放到能完整放进窗口；小图保持原始尺寸不放大。"""
+        if self._image is None:
+            return
+        iw, ih = self._image.size
+        w = max(self.canvas.winfo_width(), 200)
+        h = max(self.canvas.winfo_height(), 160)
+        self.scale = min(1.0, max((w - 40) / iw, 0.01), max((h - 40) / ih, 0.01))
+        self._render()
+
+    def _render(self):
+        iw, ih = self._image.size
+        size = (max(1, int(iw * self.scale)), max(1, int(ih * self.scale)))
+        resized = self._image.resize(size, Image.LANCZOS)
+        self._photo = ImageTk.PhotoImage(resized)
+        self.canvas.delete("all")
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        self.canvas.create_image(w // 2, h // 2, image=self._photo, anchor="center")
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_wheel(self, event):
+        factor = 1.15 if event.delta > 0 else 1 / 1.15
+        new_scale = max(self.MIN_SCALE, min(self.MAX_SCALE, self.scale * factor))
+        if new_scale != self.scale:
+            self.scale = new_scale
+            self._render()
+        return "break"
+
+    def _step(self, delta):
+        if len(self.paths) < 2:
+            return
+        self.index = (self.index + delta) % len(self.paths)
+        self._show()
+
+
 class AlgoApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1007,6 +1169,10 @@ class AlgoApp(tk.Tk):
         self._hover_index = None
         self.left_collapsed = False
         self.idea_collapsed = False
+        self.img_collapsed = self.store.get_setting(IMG_PANEL_KEY, "0") == "1"
+        self.img_rows = []
+        self.img_paths = []
+        self._thumb_refs = {}  # 缩略图 PhotoImage 缓存，防 GC 回收
         self.code_font_size = self._load_font_size(
             CODE_FONT_KEY, CODE_FONT_SIZE_DEFAULT, CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX
         )
@@ -1017,16 +1183,22 @@ class AlgoApp(tk.Tk):
         self.title(APP_TITLE)
         self.configure(bg=BG)
         scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
-        width = min(int(1000 * scale), self.winfo_screenwidth() - 60)
+        width = min(int(1400 * scale), self.winfo_screenwidth() - 60)
         height = min(int(660 * scale), self.winfo_screenheight() - 90)
         self.geometry(f"{width}x{height}")
-        # 左右侧栏都展开时也要给中间代码区留出可读宽度
+        # 四列（列表+代码+思路+题目）全开时也要给代码区留出可读宽度
         self.minsize(
-            min(int(900 * scale), self.winfo_screenwidth() - 60), int(500 * scale)
+            min(int(1240 * scale), self.winfo_screenwidth() - 60), int(500 * scale)
         )
 
         self._build_ui()
         self._reload()
+        # 剪贴板截图直接粘贴到当前算法的题目栏；文本编辑框里保持原生粘贴
+        self.bind_all("<Control-v>", self._on_paste, add="+")
+        if self.img_collapsed:  # 记忆上次的收起状态（与思路栏互相独立）
+            self.img_panel.configure(width=COLLAPSED_WIDTH)
+            self.img_toggle.configure(text="◀")
+            self._hide_img_content()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------- 界面 ----------
@@ -1097,6 +1269,64 @@ class AlgoApp(tk.Tk):
         self.listbox.bind("<Leave>", lambda _e: self._set_hover(None))
 
         tk.Frame(body, bg=SIDEBAR_BG, width=14).pack(side="left")
+
+        # 最右侧：题目图片栏，独立收起（与思路栏互不影响）
+        self.img_panel = img_panel = tk.Frame(body, bg=CARD, width=IMG_WIDTH)
+        img_panel.pack(side="right", fill="y")
+        img_panel.pack_propagate(False)
+        self.img_head = img_head = tk.Frame(img_panel, bg=CARD)
+        img_head.pack(fill="x")
+        self.img_toggle = self._make_toggle(
+            img_head, "▶", CARD, "#eceef2", "#dfe3e9",
+            TEXT_SUB, TEXT_MAIN, self._toggle_img_panel,
+        )
+        self.img_toggle.pack(side="left", padx=(8, 0))
+        self.img_title = tk.Label(
+            img_head, text="题目", bg=CARD, fg=TEXT_MAIN, font=UI_FONT_BOLD,
+            anchor="w", padx=8, pady=12,
+        )
+        self.img_title.pack(side="left", fill="x", expand=True)
+
+        # 底部固定「添加」区，内容多时不会被缩略图挤出面板
+        self.img_add_area = img_add_area = tk.Frame(img_panel, bg=CARD, padx=14, pady=12)
+        img_add_area.pack(side="bottom", fill="x")
+        self.img_add_button = tk.Button(
+            img_add_area, text="＋ 添加图片", font=UI_FONT, relief="flat",
+            bg="#eceef2", fg=TEXT_MAIN, activebackground="#e2e5ea",
+            cursor="hand2", padx=12, pady=5, command=self.add_images_dialog,
+        )
+        self.img_add_button.pack(fill="x")
+        strip_border(self.img_add_button)
+        motion.button_states(self.img_add_button, "#eceef2", "#e2e5ea", "#dfe3e9")
+        tk.Label(
+            img_add_area, text="或直接 Ctrl+V 粘贴截图", bg=CARD, fg=TEXT_SUB,
+            font=("Microsoft YaHei UI", 9), anchor="w",
+        ).pack(anchor="w", pady=(6, 0))
+
+        # 缩略图流：Canvas + 内嵌 Frame 实现纵向滚动
+        self.img_area = img_area = tk.Frame(img_panel, bg=CARD)
+        img_area.pack(fill="both", expand=True, padx=(14, 6), pady=(0, 12))
+        self.img_canvas = tk.Canvas(
+            img_area, bg=CARD, highlightthickness=0, borderwidth=0,
+        )
+        self.img_canvas.pack(side="left", fill="both", expand=True)
+        img_scroll = tk.Scrollbar(img_area, command=self.img_canvas.yview)
+        img_scroll.pack(side="right", fill="y")
+        self.img_canvas.configure(yscrollcommand=img_scroll.set)
+        self.img_list = tk.Frame(self.img_canvas, bg=CARD)
+        self._img_window = self.img_canvas.create_window(
+            (0, 0), window=self.img_list, anchor="nw",
+        )
+        self.img_list.bind(
+            "<Configure>",
+            lambda _e: self.img_canvas.configure(
+                scrollregion=self.img_canvas.bbox("all")
+            ),
+        )
+        self.img_canvas.bind("<Configure>", self._on_img_canvas_resize)
+        self.img_canvas.bind("<MouseWheel>", self._on_img_wheel)
+
+        tk.Frame(body, bg=BG, width=14).pack(side="right")
 
         # 右侧：思路，可收起成窄条
         self.idea_panel = idea_panel = tk.Frame(body, bg=CARD, width=IDEA_WIDTH)
@@ -1302,6 +1532,209 @@ class AlgoApp(tk.Tk):
         if not self.idea_area.winfo_manager():
             self.idea_area.pack(fill="both", expand=True, padx=(14, 6), pady=(0, 12))
 
+    # ---------- 题目图片栏 ----------
+
+    def _toggle_img_panel(self):
+        """与思路栏各自独立：单独按钮、单独记忆状态。"""
+        self.img_collapsed = not self.img_collapsed
+        self.store.set_setting(IMG_PANEL_KEY, "1" if self.img_collapsed else "0")
+        if self.img_collapsed:
+            self.img_toggle.configure(text="◀")
+            motion.width(
+                self.img_panel, COLLAPSED_WIDTH, SIDEBAR_ANIM_MS,
+                on_done=self._hide_img_content,
+            )
+        else:
+            self._show_img_content()
+            self.img_toggle.configure(text="▶")
+            motion.width(self.img_panel, IMG_WIDTH, SIDEBAR_ANIM_MS)
+
+    def _hide_img_content(self):
+        if not self.img_collapsed:
+            return
+        self.img_title.pack_forget()
+        self.img_area.pack_forget()
+        self.img_add_area.pack_forget()
+
+    def _show_img_content(self):
+        if not self.img_title.winfo_manager():
+            self.img_title.pack(in_=self.img_head, side="left", fill="x", expand=True)
+        if not self.img_add_area.winfo_manager():
+            # 底部区要先于内容区 pack，才能固定在面板底部
+            self.img_add_area.pack(in_=self.img_panel, side="bottom", fill="x")
+        if not self.img_area.winfo_manager():
+            self.img_area.pack(fill="both", expand=True, padx=(14, 6), pady=(0, 12))
+
+    def _on_img_canvas_resize(self, event):
+        self.img_canvas.itemconfigure(self._img_window, width=event.width)
+
+    def _on_img_wheel(self, event):
+        self.img_canvas.yview_scroll(int(-event.delta / 120), "units")
+        return "break"
+
+    def _attach_dir(self, record_id):
+        return os.path.join(ATTACH_DIR, str(record_id))
+
+    def _load_images(self, record_id):
+        self._thumb_refs.clear()
+        self.img_rows = []
+        self.img_paths = []
+        for child in self.img_list.winfo_children():
+            child.destroy()
+        if not HAS_PIL:
+            tk.Label(
+                self.img_list, text="需要安装 Pillow 才能使用题目图片：\npip install pillow",
+                bg=CARD, fg=TEXT_SUB, font=UI_FONT, justify="left",
+            ).pack(anchor="w", padx=6, pady=6)
+            self.img_add_button.configure(state="disabled")
+            return
+        self.img_add_button.configure(state="normal")
+        if record_id is None:
+            return
+        self.img_rows = self.store.list_images(record_id)
+        self.img_paths = [
+            os.path.join(self._attach_dir(record_id), filename)
+            for _id, filename in self.img_rows
+        ]
+        if not self.img_rows:
+            tk.Label(
+                self.img_list, text=IMG_EMPTY_HINT, bg=CARD, fg=TEXT_SUB,
+                font=UI_FONT, wraplength=THUMB_WIDTH, justify="left",
+            ).pack(anchor="w", padx=6, pady=6)
+            return
+        for index, (image_id, filename) in enumerate(self.img_rows):
+            self._build_thumb_item(image_id, index, filename)
+
+    def _build_thumb_item(self, image_id, index, filename):
+        path = os.path.join(self._attach_dir(self.current_id), filename)
+        frame = tk.Frame(self.img_list, bg=CARD)
+        frame.pack(fill="x", pady=(0, 10))
+        try:
+            image = Image.open(path)
+            image.thumbnail((THUMB_WIDTH, THUMB_WIDTH * 3 // 4), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(image)
+        except Exception:  # 文件损坏或被移动：保留条目并提示
+            photo = None
+        if photo is None:
+            label = tk.Label(
+                frame, text=f"无法加载：{filename}", bg=CARD, fg=TEXT_SUB,
+                font=UI_FONT, anchor="w",
+            )
+        else:
+            self._thumb_refs[image_id] = photo
+            label = tk.Label(frame, image=photo, bg=CARD, cursor="hand2")
+            label.bind("<Button-1>", lambda _e, i=index: self._open_viewer(i))
+        label.pack(fill="x")
+        # 悬停出现 ✕ 删除钮
+        del_label = tk.Label(
+            frame, text="✕", font=("Microsoft YaHei UI", 9), bg="#e0443a",
+            fg="white", padx=4, pady=1, cursor="hand2",
+        )
+        del_label.bind(
+            "<Button-1>",
+            lambda _e, iid=image_id, fn=filename: self._delete_image(iid, fn),
+        )
+        frame.bind(
+            "<Enter>",
+            lambda _e, dl=del_label, lb=label: dl.place(
+                in_=lb, relx=1.0, y=0, anchor="ne",
+            ),
+        )
+        frame.bind("<Leave>", lambda _e, dl=del_label: dl.place_forget())
+
+    def _open_viewer(self, index):
+        if self.img_paths:
+            ImageViewer(self, self.img_paths, index)
+
+    def _save_image_file(self, record_id, source, ext):
+        """把图片存入 attachments/<算法id>/，返回文件名；重名时追加序号。"""
+        folder = self._attach_dir(record_id)
+        os.makedirs(folder, exist_ok=True)
+        base = f"img_{int(time.time() * 1000)}"
+        filename = base + ext
+        counter = 1
+        while os.path.exists(os.path.join(folder, filename)):
+            filename = f"{base}_{counter}{ext}"
+            counter += 1
+        path = os.path.join(folder, filename)
+        if isinstance(source, str):
+            shutil.copy2(source, path)
+        else:  # PIL 图像（剪贴板截图）
+            source.save(path, "PNG")
+        return filename
+
+    def _import_files(self, paths):
+        if self.current_id is None or not HAS_PIL:
+            return
+        added = 0
+        for path in paths:
+            ext = os.path.splitext(path)[1].lower()
+            if ext not in IMG_EXTS:
+                continue
+            try:
+                filename = self._save_image_file(self.current_id, path, ext)
+            except OSError:
+                continue
+            self.store.add_image(self.current_id, filename)
+            added += 1
+        if added:
+            self._load_images(self.current_id)
+
+    def add_images_dialog(self):
+        if self.current_id is None or not HAS_PIL:
+            return
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            title="选择题目图片",
+            filetypes=[
+                ("图片文件", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
+                ("所有文件", "*.*"),
+            ],
+        )
+        if paths:
+            self._import_files(list(paths))
+
+    def _on_paste(self, _event=None):
+        """Ctrl+V：剪贴板里的截图/图片文件直接贴进当前算法的题目栏。"""
+        if self.current_id is None or not HAS_PIL:
+            return None
+        focus = self.focus_get()
+        if isinstance(focus, (tk.Entry, tk.Text)):
+            # 只放行可编辑的输入框（新增/编辑弹窗的字段）；
+            # 主窗口的代码区/思路栏是禁用状态的只读 Text，原生粘贴无效，不能放行
+            if str(focus.cget("state")) != "disabled":
+                return None
+        try:
+            data = ImageGrab.grabclipboard()
+        except Exception:
+            return None
+        if isinstance(data, list):  # 剪贴板里是文件路径
+            files = [p for p in data if os.path.splitext(p)[1].lower() in IMG_EXTS]
+            if files:
+                self._import_files(files)
+                self.status.configure(text=f"已粘贴 {len(files)} 张题目图片")
+                return "break"
+            return None
+        if data is None:
+            return None
+        filename = self._save_image_file(self.current_id, data, ".png")
+        self.store.add_image(self.current_id, filename)
+        self._load_images(self.current_id)
+        self.status.configure(text="已粘贴 1 张题目图片")
+        return "break"
+
+    def _delete_image(self, image_id, filename):
+        if not messagebox.askyesno(
+            "删除确认", "确定删除这张题目图片吗？", parent=self, icon="warning",
+        ):
+            return
+        self.store.delete_image(image_id)
+        try:
+            os.remove(os.path.join(self._attach_dir(self.current_id), filename))
+        except OSError:
+            pass
+        self._load_images(self.current_id)
+
     # ---------- 数据 ----------
 
     def _reload(self, select_id=None):
@@ -1336,6 +1769,7 @@ class AlgoApp(tk.Tk):
         self.meta_label.configure(text="")
         self._set_code(message, "generic")
         self._set_idea("")
+        self._load_images(None)
         self._set_record_actions_enabled(False)
         self._fade_in_detail()
 
@@ -1390,6 +1824,7 @@ class AlgoApp(tk.Tk):
         )
         self._set_code(code, self.language)
         self._set_idea(idea)
+        self._load_images(record_id)
         self._set_record_actions_enabled(True)
         self._fade_in_detail()
 
@@ -1477,6 +1912,8 @@ class AlgoApp(tk.Tk):
             return
         position = [row[0] for row in self.records].index(record_id)
         self.store.delete(record_id)
+        # 连带删除该算法的题目图片目录
+        shutil.rmtree(self._attach_dir(record_id), ignore_errors=True)
         remaining = self.store.all_records()
         if not remaining:
             self._reload()
