@@ -1,5 +1,6 @@
 # 个人数据：本地算法记录数据库，程序运行时自动重建
 algorithms.db
+attachments/
 
 # Python
 __pycache__/
